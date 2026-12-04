@@ -118,7 +118,7 @@ MODULE ORGW; (* 65C816 .816 module serializer — companion to ORG.
     Files.Set(R, F, 0);
     Files.WriteString(R, modid);
     Write4(R, key);
-    Files.WriteByte(R, version MOD 100H);
+    Files.WriteByte(R, version MOD 10H + OCG.system MOD 10H * 10H);   (* the layout, and the system (-sys) *)
     Write4(R, size);
 
     obj := ORB.topScope.next;

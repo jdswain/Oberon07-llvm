@@ -104,6 +104,7 @@ MODULE OCG; (* 65C816 instruction encoder.
     fault: BOOLEAN;            (* a fixed buffer (code/reloc) overflowed *)
     xops*: BOOLEAN;            (* -x: code for the core with its extension after WDM *)
     stock*: BOOLEAN;           (* -816: code for a stock 65C816, its direct page and stack in bank 0 *)
+    system*: INTEGER;          (* -sys: the system a module is for, the version byte's high 4 bits: 0 OS16, 1 MiniDOS *)
     (* the peephole (emit): the instructions held back after a store to a
        register, held[0] that store, to pend; A's register (-1: none), and
        whether N and Z are A's; the furthest place a branch was emitted
