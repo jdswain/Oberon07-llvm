@@ -1,11 +1,11 @@
 MODULE StrPass;
 
-  PROCEDURE FirstByte*(VAR s: ARRAY OF CHAR): INTEGER;
+  PROCEDURE FirstByte*(s: ARRAY OF CHAR): INTEGER;
   BEGIN
     RETURN ORD(s[0])
   END FirstByte;
 
-  PROCEDURE Length*(VAR s: ARRAY OF CHAR): INTEGER;
+  PROCEDURE Length*(s: ARRAY OF CHAR): INTEGER;
     VAR i: INTEGER;
   BEGIN
     i := 0;
