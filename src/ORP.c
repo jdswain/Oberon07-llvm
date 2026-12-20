@@ -2085,6 +2085,7 @@ static void Declarations(LONGINT *varsize, LONGINT parblksize) {
                     ORS_Mark("type expected");
                     basetyp = intType;
                 }
+                if (basetyp->size == 4) while (ORG_StrOffset() % 4 != 0) ORG_PutByte(0);
                 start = ORG_StrOffset();
                 count = 0;
                 if (sym == ORS_lbrace) {
@@ -2102,6 +2103,11 @@ static void Declarations(LONGINT *varsize, LONGINT parblksize) {
                         } else if (basetyp->size == 2) {
                             ORG_PutByte(val & 0xFF);
                             ORG_PutByte((val >> 8) & 0xFF);
+                        } else if (basetyp->size == 4) {
+                            ORG_PutByte(val & 0xFF);
+                            ORG_PutByte((val >> 8) & 0xFF);
+                            ORG_PutByte((val >> 16) & 0xFF);
+                            ORG_PutByte((val >> 24) & 0xFF);
                         }
                         count++;
                         if (sym == ORS_comma) {

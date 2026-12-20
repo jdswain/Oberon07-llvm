@@ -474,13 +474,14 @@ MODULE ORP; (* NW 25.6.2014 / AP 4.3.2020 / 8.3.2019 in Oberon-07.
              The elements are emitted into the module data (string) section;
              the Const object carries that offset and an Array type, so it is
              read-only indexed like any other array. Element type must be
-             1 or 2 bytes (BYTE/CHAR/INTEGER). *)
+             1, 2 or 4 bytes (BYTE/CHAR/INTEGER, the LLVM backend's INTEGER
+             and the 65C816's LONGINT: 4 aligned to 4). *)
           ORS.Get(ORPS.sym); ORPS.Check(ORS.of, "OF?");
           ORPS.qualident(tobj);
           IF tobj.class = ORB.Typ THEN tp := tobj.type
           ELSE ORS.Mark("not a type"); tp := ORB.intType END;
           ccount := 0; cl := NIL;
-          IF (tp.size # 1) & (tp.size # 2) THEN ORS.Mark("element type must be 1 or 2 bytes") END;
+          IF (tp.size # 1) & (tp.size # 2) & (tp.size # 4) THEN ORS.Mark("element type must be 1, 2 or 4 bytes") END;
           IF ORPS.sym = ORS.lbrace THEN
             ORS.Get(ORPS.sym);
             WHILE (ORPS.sym # ORS.rbrace) & (ORPS.sym # ORS.eot) DO
@@ -499,10 +500,13 @@ MODULE ORP; (* NW 25.6.2014 / AP 4.3.2020 / 8.3.2019 in Oberon-07.
              data, in order *)
           ce := NIL;
           WHILE cl # NIL DO cv := cl; cl := cl.next; cv.next := ce; ce := cv END;
+          IF tp.size = 4 THEN WHILE ORG.StrOffset() MOD 4 # 0 DO ORG.PutByte(0) END END;
           cstart := ORG.StrOffset();
           WHILE ce # NIL DO
             IF tp.size = 1 THEN ORG.PutByte(ce.val)
             ELSIF tp.size = 2 THEN ORG.PutByte(ce.val); ORG.PutByte(ce.val DIV 100H)
+            ELSIF tp.size = 4 THEN ORG.PutByte(ce.val); ORG.PutByte(ce.val DIV 100H);
+              ORG.PutByte(ce.val DIV 10000H); ORG.PutByte(ce.val DIV 1000000H)
             END;
             ce := ce.next
           END;

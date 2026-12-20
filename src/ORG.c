@@ -744,12 +744,29 @@ void ORG_MakeRealItem(ORG_Item *x, REAL val) {
     x->backend2 = NULL;
 }
 
+// Structured constants (ARRAY OF T {...} in a CONST): the parser puts
+// their bytes here, in order; each becomes a constant global of its own
+// when it is first used (ConstData), named by the constant, so a module
+// that imports it reaches the exporter's (Mod__Name).
+static unsigned char *CData = NULL;
+static LONGINT CDataLen = 0, CDataCap = 0;
+LONGINT ORG_StrOffset(void) { return CDataLen; }
+void ORG_PutByte(int b) {
+    if (CDataLen == CDataCap) {
+        CDataCap = CDataCap ? CDataCap * 2 : 4096;
+        CData = realloc(CData, (size_t)CDataCap);
+    }
+    CData[CDataLen++] = (unsigned char)b;
+}
+
 void ORG_MakeStringItem(ORG_Item *x, LONGINT len) {
     x->mode = ORB_Const;
     x->type = strType;
-    // x->a holds the first byte so `s := "x"` (one-char string → CHAR) folds
-    // into a constant store via ORG_StrToChar without a load.
-    x->a = (len > 0) ? (uint8_t)ORS_str[0] : 0;
+    // x->a is the string's offset in the constant data (as on the 65C816),
+    // so that a named string constant (CONST s = "...") keeps its bytes:
+    // ORG_StrToChar takes its one character from there, ConstData makes
+    // the constant's own global from them when it is used.
+    { LONGINT i; x->a = CDataLen; for (i = 0; i < len; i++) ORG_PutByte((uint8_t)ORS_str[i]); }
     x->b = len;
     x->r = 0;
     x->rdo = TRUE;
@@ -781,8 +798,41 @@ void ORG_MakeDataItem(ORG_Item *x, ORB_Type *typ, LONGINT offset, LONGINT size) 
     x->backend2 = NULL;
 }
 
-LONGINT ORG_StrOffset(void) { return 0; }
-void ORG_PutByte(int b) { (void)b; }
+// A string constant's length, its 0X counted: its type's, imported, else
+// the parser's (lev).
+static LONGINT StrConstLen(ORB_Object *y) {
+    return y->lev < 0 ? y->type->len : y->lev;
+}
+
+// The address of an array constant: its global, defined here (its bytes,
+// read-only, aligned to 4) or, imported, the exporter's.
+static LLVMValueRef ConstData(ORB_Object *y) {
+    if (y->backend) return (LLVMValueRef)y->backend;
+    char qname[200];
+    BOOLEAN imported = y->lev < 0;
+    if (imported || y->expo)   // (lev is its size here, not its level)
+        snprintf(qname, sizeof(qname), "%s__%s", find_module_name(y), y->name);
+    else
+        snprintf(qname, sizeof(qname), "%s__%s.%lld", ModName, y->name, (long long)y->val);
+    LLVMValueRef g = LLVMGetNamedGlobal(Mod, qname);
+    if (!g) {
+        LONGINT n = y->type->form == ORB_String ? StrConstLen(y) : y->type->size;
+        LLVMTypeRef ty = LLVMArrayType2(Ty_i8, (uint64_t)(n > 0 ? n : 0));
+        g = LLVMAddGlobal(Mod, ty, qname);
+        if (imported) {
+            LLVMSetLinkage(g, LLVMExternalLinkage);
+        } else {
+            LONGINT off = y->val;
+            if (off < 0 || off + n > CDataLen) { ORS_Mark("internal: array constant's data"); off = 0; n = 0; }
+            LLVMSetInitializer(g, LLVMConstStringInContext(Ctx, n > 0 ? (const char *)CData + off : "", (unsigned)n, 1));
+            LLVMSetLinkage(g, y->expo ? LLVMExternalLinkage : LLVMPrivateLinkage);
+        }
+        LLVMSetGlobalConstant(g, 1);
+        LLVMSetAlignment(g, 4);
+    }
+    y->backend = g;
+    return g;
+}
 void ORG_PatchStr(LONGINT off, LONGINT val, LONGINT size) { (void)off; (void)val; (void)size; }
 void ORG_CopyStr(LONGINT dst, LONGINT src, LONGINT size) { (void)dst; (void)src; (void)size; }
 
@@ -856,6 +906,17 @@ void ORG_MakeItem(ORG_Item *x, ORB_Object *y, LONGINT curlev) {
         if (is_open_array(y) && y->backend2) {
             x->backend2 = LLVMBuildLoad2(Bld, Ty_i32, y->backend2, "len");
         }
+    } else if (y->class == ORB_Const && y->type && y->type->form == ORB_String) {
+        // a named string constant: its bytes' global (ConstData); an
+        // imported one's character is read from it (r = -1, ORG_StrToChar)
+        x->b = StrConstLen(y);
+        x->backend = ConstData(y);
+        if (y->lev < 0) x->r = -1;
+    } else if (y->class == ORB_Const && y->type && y->type->form == ORB_Array) {
+        // an array constant: read-only data, indexed as a variable is
+        x->mode = ORB_Var;
+        x->rdo = TRUE;
+        x->backend = ConstData(y);
     } else if (y->class == ORB_Const && y->type && y->type->form == ORB_Proc) {
         x->backend = LookupProc(y);
     }
@@ -1366,7 +1427,21 @@ void ORG_Neg(ORG_Item *x) {
     }
 }
 
+// Integer constants folded, as Wirth's ORG does: both operands constant,
+// the result a constant (the wider operand's type), so that a constant
+// expression (CONST N = M * 4, an array's length) is one.
+static BOOLEAN IntConsts(ORG_Item *x, ORG_Item *y) {
+    if (x->mode != ORB_Const || y->mode != ORB_Const) return FALSE;
+    if (!x->type || !y->type || x->type->form != ORB_Int || y->type->form != ORB_Int) return FALSE;
+    if (y->type->size > x->type->size) x->type = y->type;
+    return TRUE;
+}
+
 void ORG_AddOp(LONGINT op, ORG_Item *x, ORG_Item *y) {
+    if (IntConsts(x, y)) {
+        x->a = op == ORS_plus ? x->a + y->a : x->a - y->a;
+        return;
+    }
     LLVMValueRef a = LoadItem(x), b = LoadItem(y);
     coerce_pair(x, y, &a, &b);
     LLVMValueRef r;
@@ -1380,6 +1455,7 @@ void ORG_AddOp(LONGINT op, ORG_Item *x, ORG_Item *y) {
 }
 
 void ORG_MulOp(ORG_Item *x, ORG_Item *y) {
+    if (IntConsts(x, y)) { x->a = x->a * y->a; return; }
     LLVMValueRef a = LoadItem(x), b = LoadItem(y);
     coerce_pair(x, y, &a, &b);
     x->mode = Reg;
@@ -1387,6 +1463,12 @@ void ORG_MulOp(ORG_Item *x, ORG_Item *y) {
 }
 
 void ORG_DivOp(LONGINT op, ORG_Item *x, ORG_Item *y) {
+    if (IntConsts(x, y) && y->a != 0) {   // floored, as below
+        LONGINT q = x->a / y->a, r = x->a % y->a;
+        if (r != 0 && ((r < 0) != (y->a < 0))) { q--; r += y->a; }
+        x->a = op == ORS_div ? q : r;
+        return;
+    }
     LLVMValueRef a = LoadItem(x), b = LoadItem(y);
     coerce_pair(x, y, &a, &b);
     x->mode = Reg;
@@ -1424,6 +1506,11 @@ void ORG_RealOp(INTEGER op, ORG_Item *x, ORG_Item *y) {
 
 // --- Sets — placeholder ---
 void ORG_Singleton(ORG_Item *x) {
+    if (x->mode == ORB_Const) {          /* {c}: a constant, as the 65C816's */
+        x->a = (LONGINT)(((uint32_t)1) << (x->a & 31));
+        x->type = setType;
+        return;
+    }
     LLVMValueRef i = LoadItem(x);
     LLVMValueRef one = LLVMConstInt(Ty_i32, 1, 0);
     x->mode = Reg;
@@ -1434,6 +1521,12 @@ void ORG_Singleton(ORG_Item *x) {
 // Formula: (~0u >> (31 - hi)) & (~0u << lo) — well-defined for any
 // (lo, hi) ∈ [0, 31] without the shift-by-32 UB the naive version hits.
 void ORG_Set(ORG_Item *x, ORG_Item *y) {
+    if (x->mode == ORB_Const && y->mode == ORB_Const) {   /* {lo .. hi}: a constant */
+        uint32_t m = 0; LONGINT i;
+        for (i = x->a; i <= y->a; i++) if (i >= 0 && i < 32) m |= ((uint32_t)1) << i;
+        x->a = (LONGINT)m; x->type = setType;
+        return;
+    }
     LLVMValueRef lo = LoadItem(x);
     LLVMValueRef hi = LoadItem(y);
     LLVMValueRef all_ones = LLVMConstInt(Ty_i32, 0xFFFFFFFF, 0);
@@ -1456,6 +1549,15 @@ void ORG_In(ORG_Item *x, ORG_Item *y) {
     x->backend = c;
 }
 void ORG_SetOp(LONGINT op, ORG_Item *x, ORG_Item *y) {
+    if (x->mode == ORB_Const && y->mode == ORB_Const) {   /* folded: a constant */
+        uint32_t a = (uint32_t)x->a, b = (uint32_t)y->a, r;
+        if (op == ORS_plus)       r = a | b;
+        else if (op == ORS_minus) r = a & ~b;
+        else if (op == ORS_times) r = a & b;
+        else                      r = a ^ b;
+        x->a = (LONGINT)r; x->type = setType;
+        return;
+    }
     LLVMValueRef a = LoadItem(x), b = LoadItem(y);
     LLVMValueRef r;
     if (op == ORS_plus)       r = LLVMBuildOr (Bld, a, b, "sor");
@@ -1495,7 +1597,17 @@ static LLVMRealPredicate fcmp_pred(INTEGER op) {
 void ORG_IntRelation(INTEGER op, ORG_Item *x, ORG_Item *y) {
     LLVMValueRef a = LoadItem(x), b = LoadItem(y);
     coerce_pair(x, y, &a, &b);
-    LLVMValueRef c = LLVMBuildICmp(Bld, icmp_pred(op), a, b, "cmp");
+    LLVMIntPredicate p = icmp_pred(op);
+    if (LLVMTypeOf(a) == Ty_i8) {   // CHAR and BYTE: unsigned, 0 .. 255
+        switch (p) {
+        case LLVMIntSLT: p = LLVMIntULT; break;
+        case LLVMIntSLE: p = LLVMIntULE; break;
+        case LLVMIntSGT: p = LLVMIntUGT; break;
+        case LLVMIntSGE: p = LLVMIntUGE; break;
+        default: break;
+        }
+    }
+    LLVMValueRef c = LLVMBuildICmp(Bld, p, a, b, "cmp");
     consume_arc(x, a);
     consume_arc(y, b);
     x->mode = Cond;
@@ -1537,6 +1649,12 @@ void ORG_StringRelation(INTEGER op, ORG_Item *x, ORG_Item *y) {
 
 // --- Assignment ---
 void ORG_StrToChar(ORG_Item *x) {
+    if (x->r == -1 && x->backend) {   // imported: its character loaded
+        x->backend = LLVMBuildLoad2(Bld, Ty_i8, (LLVMValueRef)x->backend, "ch");
+        x->mode = Reg; x->r = 0;
+    } else if (x->a >= 0 && x->a < CDataLen) {
+        x->a = CData[x->a];
+    } else x->a = 0;
     x->type = charType;
     x->orig_type = charType;
 }
@@ -1736,6 +1854,8 @@ void ORG_For1(ORG_Item *x, ORG_Item *y, ORG_Item *z, ORG_Item *w, LONGINT *L) {
     LLVMIntPredicate pred = (w->mode == ORB_Const && w->a < 0)
         ? LLVMIntSGE   // descending: continue while x >= z
         : LLVMIntSLE;  // ascending:  continue while x <= z
+    if (LLVMTypeOf(xv) == Ty_i8)   // a CHAR or BYTE control variable: unsigned
+        pred = pred == LLVMIntSGE ? LLVMIntUGE : LLVMIntULE;
     LLVMValueRef cont = LLVMBuildICmp(Bld, pred, xv, zv, "fortest");
     LLVMBasicBlockRef body_bb = append_block("for_body");
     LLVMBasicBlockRef exit_bb = append_block("for_exit");
@@ -1791,8 +1911,9 @@ void ORG_CaseRange(ORG_Item *x, LONGINT lo, LONGINT hi, LONGINT *chain) {
     LLVMTypeRef xt = LLVMTypeOf(xv);
     LLVMValueRef lov = LLVMConstInt(xt, (uint64_t)(int64_t)lo, 1);
     LLVMValueRef hiv = LLVMConstInt(xt, (uint64_t)(int64_t)hi, 1);
-    LLVMValueRef ge = LLVMBuildICmp(Bld, LLVMIntSGE, xv, lov, "ge");
-    LLVMValueRef le = LLVMBuildICmp(Bld, LLVMIntSLE, xv, hiv, "le");
+    bool u8 = xt == Ty_i8;   // CHAR, BYTE: unsigned
+    LLVMValueRef ge = LLVMBuildICmp(Bld, u8 ? LLVMIntUGE : LLVMIntSGE, xv, lov, "ge");
+    LLVMValueRef le = LLVMBuildICmp(Bld, u8 ? LLVMIntULE : LLVMIntSLE, xv, hiv, "le");
     LLVMValueRef in = LLVMBuildAnd(Bld, ge, le, "in_range");
     LLVMBasicBlockRef hit  = append_block("case_hit");
     LLVMBasicBlockRef miss = append_block("case_miss");
@@ -2531,6 +2652,7 @@ void ORG_Adr(ORG_Item *x) {
 void ORG_Open(const char *modid, INTEGER v) {
     (void)v;
     ORG_pc = 0;
+    CDataLen = 0;
     ORG_varsize = 0;
     LabelCount = 0;
     CallTop = -1;
@@ -2776,6 +2898,14 @@ void ORG_Close(Ident modid, LONGINT key, LONGINT nofent) {
     /* Deferred type descriptors: the vtables are only complete now that
        every method declaration has been seen. */
     finalize_tds();
+
+    /* Exported structured constants (arrays, strings): defined here, for
+       the modules that import them, used here or not. */
+    for (ObjectPtr o = topScope ? topScope->next : NULL; o; o = o->next) {
+        if (o->expo && o->class == ORB_Const && o->type &&
+            (o->type->form == ORB_Array || o->type->form == ORB_String))
+            (void)ConstData(o);
+    }
 
     /* Emit the runtime-introspectable exports table for this module. */
     emit_exports_table(modid);

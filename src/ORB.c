@@ -795,6 +795,15 @@ void Import(char *modid, char *modid1) {
                     if (class == ORB_Const) {
                         if (obj->type->form == ORB_Real) {
                             Files_ReadInt(&R, &obj->val);
+                        } else if (obj->type->form == ORB_String) {
+                            /* its offset in its module's data, and its length:
+                               a type of its own (as self/ORB.Mod) */
+                            LONGINT len;
+                            ORB_Type *t;
+                            Files_ReadNum(&R, &obj->val);
+                            Files_ReadNum(&R, &len);
+                            t = malloc(sizeof(ORB_Type));
+                            *t = *obj->type; t->len = len; obj->type = t;
                         } else {
                             Files_ReadNum(&R, &obj->val);
                         }
@@ -1081,6 +1090,11 @@ void Export(const char *modid, BOOLEAN *newSF, int32_t *key) {
                     // Structured constant: export offset from SB (varsize + str_offset)
                     extern LONGINT ORG_varsize;
                     Files_WriteNum(&R, ORG_varsize + obj->val);
+                } else if (obj->type->form == ORB_String) {
+                    /* in the data; its length (as self/ORB.Mod) */
+                    extern LONGINT ORG_varsize;
+                    Files_WriteNum(&R, ORG_varsize + obj->val);
+                    Files_WriteNum(&R, obj->lev);
                 } else {
                     Files_WriteNum(&R, obj->val);
                 }
