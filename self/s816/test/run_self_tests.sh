@@ -87,6 +87,14 @@ for pass in 1 2; do
   done
 done
 
+# A trap's report less what the kernel's size moves: its absolute address, D
+# and S. The trap's number, the module and offset, P and the code before it
+# are compared.
+mask_trap() {
+  sed -E -e 's/^(TRAP [0-9]+ at )[0-9A-F]{2}:[0-9A-F]{4}$/\1**:****/' \
+         -e 's/^(  P [0-9A-F]{2} )D [0-9A-F]{4} S [0-9A-F]{4} /\1D **** S **** /'
+}
+
 LEVELS=("$@")
 if [ ${#LEVELS[@]} -eq 0 ]; then
   # Discover level prefixes present as *.expected (L0..L15, sorted numerically).
@@ -147,7 +155,7 @@ for lvl in "${LEVELS[@]}"; do
     # Output from Out's "OK", as the kernel starts, up to em16's statistics
     # (the blank line before "Executed"): what the goldens capture.
     actual="$(echo "$full" | awk '/^OK$/{f=1} /^Executed /{exit} f{print}' | sed -e :a -e '/^\n*$/{$d;N;ba' -e '}')"
-    if [ "$actual" = "$(cat "$exp")" ]; then
+    if [ "$(echo "$actual" | mask_trap)" = "$(mask_trap < "$exp")" ]; then
       echo "PASS  $bn"; PASS=$((PASS + 1))
     else
       echo "FAIL  $bn (output mismatch)"; FAIL=$((FAIL + 1))
