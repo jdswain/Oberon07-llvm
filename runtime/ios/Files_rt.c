@@ -68,6 +68,16 @@ extern FileDesc *Files__NewFileDesc(void);
 extern void      oc_retain(void *p);
 extern void      oc_release(void *p);
 
+/* Materialize an iCloud Drive item (if `path` is one — a no-op
+ * otherwise) before touching its content. See FileCoordination.swift
+ * for why: FolderAccess's folder-level security scope is enough for
+ * directory listings, but reading/writing a specific file's bytes
+ * through plain fopen() isn't reliable until the OS has actually
+ * downloaded it. Best-effort — the fopen()/fread() that follows is
+ * still the real success/failure signal. */
+extern void ios_coordinate_read(const char *path);
+extern void ios_coordinate_write(const char *path);
+
 static FileBuf *new_buf(void) {
     FileBuf *b = calloc(1, sizeof(FileBuf));
     return b;
@@ -100,6 +110,7 @@ static void copy_name(const char *src, int src_len, char *dst, size_t cap) {
 /* Read entire host file into a fresh FileBuf. Returns NULL on ENOENT. */
 static FileBuf *read_file(const char *path, int *date_out) {
     struct stat st;
+    ios_coordinate_read(path);
     if (stat(path, &st) != 0) return NULL;
     FILE *fp = fopen(path, "rb");
     if (!fp) return NULL;
@@ -113,6 +124,7 @@ static FileBuf *read_file(const char *path, int *date_out) {
 }
 
 static int write_file(const char *path, const FileBuf *b) {
+    ios_coordinate_write(path);
     FILE *fp = fopen(path, "wb");
     if (!fp) return -1;
     if (b->len > 0) {
